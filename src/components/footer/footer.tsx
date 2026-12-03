@@ -17,7 +17,8 @@ const Footer: React.FC = () => (
     <div className="bottom">
       <p>
         Bowe IO Ltd (4GL Apps), 29 Oldfield Rd, Windermere, Cumbria, England,
-        LA23 2AZ. Company No: 08777171 VAT: 203914240
+        LA23 2AZ. Company No: 08777171. VAT No: 203914240 (registered
+        08DEC2014). EORI: GB203914240000
       </p>
       <p>
         <a href="/cyber-essentials-certified/">Cyber Essentials Certified</a>
