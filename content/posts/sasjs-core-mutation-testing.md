@@ -3,7 +3,7 @@ title: 'Mutation Testing SAS Macros - Would Your Tests Notice a Bug?'
 date: 2026-12-06T09:00:00.000Z
 layout: POST
 path: /sasjs-core-mutation-testing
-description: A passing test proves less than it appears to. SASjs Core now has a mutation harness that breaks a macro in one reviewed place and checks that its test goes red. What a mutation looks like in SAS, how the harness runs one against a real SAS server, and the kinds of gap it keeps finding.
+description: A passing test proves less than it appears to. Mutation testing breaks a macro on purpose, one line at a time, to see whether its tests notice. What a mutation is, which ones are worth trying on a SAS macro, and the assertions that catch them.
 category: SASjs
 featuredImage: ../assets/sasjs-core-mutation-testing.jpeg
 tags:
@@ -16,36 +16,33 @@ tags:
 
 ![A macro, one mutated line, and the test that catches it](../assets/sasjs-core-mutation-testing.jpeg)
 
-A test that runs and passes tells you the macro did not fall over. It does not tell you the test would have failed had the macro been wrong. Mutation testing measures exactly that: break the code on purpose, in one small place, and see whether the suite goes red. [SASjs Core](https://github.com/sasjs/core) now carries a [mutation harness](https://github.com/sasjs/core/tree/main/mutation) for its macro tests, and this post covers what a mutation looks like in a SAS macro library, how the harness runs one against a real SAS server, and what the mutations that survive have had in common. It is written for anyone who maintains SAS macros and tests them with [sasjs test](https://cli.sasjs.io/test/).
+A test that passes tells you the macro ran and nothing fell over. It tells you much less about whether the test would have failed had the macro been wrong. Mutation testing checks that directly: change one line of the macro on purpose, run its tests, and see whether any of them fails. This post explains the technique using macros from [SASjs Core](https://github.com/sasjs/core), lists the changes worth making to a SAS macro, and shows the assertions that catch them. It is for anyone who writes SAS macros and tests them, with [sasjs test](https://cli.sasjs.io/test/) or anything else.
 
-## Killed, survived, equivalent
+## A test that passes for the wrong macro
 
-A deliberately broken copy of a macro is a mutant. If a test fails against it, the mutant is killed. If every test still passes, it survived - and a survivor usually points at an assertion nobody wrote. The exception is an equivalent mutant: a change that cannot alter behaviour for any input the macro accepts, which no test could ever catch.
-
-Take [mf_existvar](https://core.sasjs.io/mf__existvar_8sas.html), documented as returning 0 if a variable does not exist "and the position of the var if it does". The line that does the work:
+[mf_existvar](https://core.sasjs.io/mf__existvar_8sas.html) is documented as returning 0 if a variable does not exist, "and the position of the var if it does". This is the line that returns the position:
 
 ```sas
-  %else %do;
     %sysfunc(varnum(&dsid,&var))
-    %let rc=%sysfunc(close(&dsid));
-  %end;
 ```
 
-A mutation that turns that position into a plain 1:
+A reasonable test for it, written with [mp_assert](https://core.sasjs.io/mp__assert_8sas.html):
 
-```json
-{
-  "id": "existvar-position-lost",
-  "macro": "mf_existvar",
-  "test": "mf_existvar",
-  "expected": "killed",
-  "description": "A variable that exists returns 1 instead of its position",
-  "find": "%sysfunc(varnum(&dsid,&var))",
-  "replace": "%eval(%sysfunc(varnum(&dsid,&var))>0)"
-}
+```sas
+%mp_assert(
+  iftrue=(%mf_existvar(sashelp.class,age)>0),
+  desc=Checking that an existing variable is found,
+  outds=work.test_results
+)
 ```
 
-The test at the time asserted `%mf_existvar(sashelp.class,age)>0`. The real macro satisfies that, and so does the mutant, so the mutant survived: half of the documented contract was untested. An assertion that kills it asks for the position itself - `age` is the third column of `sashelp.class`:
+It passes. Now break the macro, so that it returns 1 for any variable that exists:
+
+```sas
+    %eval(%sysfunc(varnum(&dsid,&var))>0)
+```
+
+The test still passes. The macro no longer does what its documentation says, and nothing noticed. An assertion that does notice asks for the position itself, and `age` is the third column of `sashelp.class`:
 
 ```sas
 %mp_assert(
@@ -55,49 +52,39 @@ The test at the time asserted `%mf_existvar(sashelp.class,age)>0`. The real macr
 )
 ```
 
-## A mutation is a reviewed find-and-replace
+That is one round of mutation testing: a deliberate change, a test run, and a new assertion.
 
-The harness is not a mutation engine that generates changes by rule. Every entry in [mutations.json](https://github.com/sasjs/core/blob/main/mutation/mutations.json) is an explicit definition that went through code review: one exact `find` and `replace` on one macro, the test that should notice, a one-sentence `description` of the behaviour it breaks, and the outcome the reviewer `expected`. The `find` text must match the macro source exactly once. No match means the macro has changed and the definition is stale; two matches would change a site the reviewer never looked at. Either way the change is refused, not applied.
+## The vocabulary
 
-## What the runner does
+The deliberate change is a mutation, and the macro with the change applied is a mutant. If any test fails against a mutant, the mutant is killed. If every test still passes, it survived, and a survivor usually points at an assertion nobody wrote. Some survivors are equivalent mutants: the change cannot alter behaviour for any input the macro accepts, so no test could kill it.
 
-[run.mjs](https://github.com/sasjs/core/blob/main/mutation/run.mjs) works in a temporary copy of the repo, so the working tree is never modified, and against a real SAS environment. For each definition it:
+## Why a passing test is not enough
 
-1. Reads the unmutated macro from the repo and applies the change to the copy, so one mutation can never leak into the next.
-2. Runs `sasjs cb` to compile and build.
-3. Reads the compiled test program back and compares counts with the unmutated build: one occurrence of the original text must have become one occurrence of the replacement. A plain "contains the replacement" check proves nothing, because text such as `dlm=%str(,)` already sits in a macro's own documentation examples.
-4. Deploys to an isolated app location (`<appLoc>-mutation` by default; it refuses to run against the target's own) and runs the named test.
-5. Restores the macro and moves on.
+Coverage tells you which lines ran. A line can run in every test without anything checking its result, as `varnum` did above. Mutation testing works from the other end: it takes one line and finds out whether any assertion depends on it.
 
-An unmutated baseline runs first and must pass - a suite that is already red cannot demonstrate anything. The target must already be authenticated:
+That matters in SAS macro code because macro bugs are often quiet. A macro that overwrites the caller's macro variable, leaves a dataset open, or returns the wrong value when a table is missing puts nothing in the log. A test that only checks the usual case passes either way.
 
-```bash
-sasjs auth login -t server
-node mutation/run.mjs --target server
-```
+## Mutations worth trying on a SAS macro
 
-Each row of the report gives the outcome, the reviewed expectation, how many tests execute that macro, and the time taken. These are the `mf_existvar` rows from the run recorded in [pull request 593](https://github.com/sasjs/core/pull/593):
+A good mutation is small and stays inside what the macro is documented to do. It should look like a mistake a developer could really make:
 
-```text
-existvar-position-lost       killed    killed       9 test(s)  38.4s
-  mf_existvar: failed: Checking that the position of the variable is returned
-existvar-unopenable-value    killed    killed       9 test(s)  34.0s
-  mf_existvar: failed: Checking a dataset that cannot be opened returns 0
-existvar-handle-leak         killed    killed       9 test(s)  33.5s
-  mf_existvar: failed: Checking that the dataset is released after a variable lookup
-existvar-handle-leak-novar   killed    killed       9 test(s)  33.9s
-  mf_existvar: failed: Checking final err condition
-existvar-scope-leak          killed    killed       9 test(s)  35.3s
-  mf_existvar: failed: Checking that mf_existvar does not leak scope
-```
+* Change a default: `dlm=%str( )` becomes `dlm=%str(,)`.
+* Invert a condition: `%if &vtype=&typefilter` becomes `%if &vtype ne &typefilter`.
+* Ignore a parameter: `attrn(&dsid,&attr)` becomes `attrn(&dsid,NLOBS)`.
+* Change what the failure path returns: the `-1` for a dataset that cannot be opened becomes `0`.
+* Remove a normalisation: `%upcase(&typefilter)` becomes `&typefilter`.
+* Drop one name from the `%local` statement.
+* Replace `%sysfunc(close(&dsid))` with a constant, so the dataset is never closed.
 
-Killed and survived are not the only outcomes. A mutation that will not compile, or never reaches the compiled program, is `invalid`; a failed deploy or a timeout is an `error`. Neither says anything about the tests, so neither is counted as a kill. The exit code is non-zero whenever an outcome differs from the reviewed expectation.
+Avoid changes that stop the macro compiling. A syntax error fails every test, which says nothing about the tests.
 
-## What the survivors have in common
+The last two in the list often survive even a careful test, for reasons the next two sections explain.
 
-The list of definitions keeps growing, so this post does not count them - the definitions file is the record. The pattern has been steadier than the totals. In the first rounds, every macro put through the harness had at least one mutation that its existing test let through, and in nearly every case the unmodified macro passed the assertion written to close the gap. It already behaved correctly, and nothing was checking. The gaps fall into three groups.
+## Scope leaks: give the caller something to lose
 
-**Scope leaks.** Macro after macro survived losing one name from its `%local` statement, including some whose tests already ran [mp_assertscope](https://core.sasjs.io/mp__assertscope_8sas.html). The main reason is a macro language rule: `%let` inside a macro only writes to an outer variable if one of that name already exists, otherwise it quietly creates a local. A snapshot of a session that has no `rc` shows nothing leaking. The fix is to give the caller variables with the same names as the macro's locals before taking the snapshot, and to make sure the call reaches the code that uses them - the `mf_getvarcount` check had to pass a type filter before its loop counter was exercised at all:
+[mp_assertscope](https://core.sasjs.io/mp__assertscope_8sas.html) takes a snapshot of the global macro variables before a call and compares it afterwards. A macro that has lost a name from its `%local` statement can still pass that check, because of a macro language rule: `%let` inside a macro only writes to an outer variable if one of that name already exists, and otherwise creates a local one. In a session with no `rc`, a macro that forgot to declare `rc` leaks nothing. In a job that has its own `rc`, the same macro overwrites it.
+
+So give the caller variables with the same names as the macro's locals before taking the snapshot:
 
 ```sas
 %let dsid=keep me;
@@ -111,7 +98,11 @@ The list of definitions keeps growing, so this post does not count them - the de
 )
 ```
 
-**Dataset handles left open.** Replacing `%sysfunc(close(&dsid))` with a constant went unnoticed in several macros, because no test went back to a table that code path had opened. A dataset that is still open cannot be renamed, and `rename()` reports through its return code instead of the log, so the check is one assertion:
+The call also has to reach the code that uses those variables. A loop counter is only at risk if the test takes the branch with the loop in it.
+
+## Open datasets: try to rename the table
+
+Replace `%sysfunc(close(&dsid))` with a constant and the macro leaves its dataset open. Often nothing fails, because an open dataset only gets in the way when something later needs it exclusively. A dataset that is still open cannot be renamed, and the `rename` function reports through its return code instead of the log, so one assertion is enough:
 
 ```sas
 data work.existvar_handles;
@@ -127,11 +118,25 @@ run;
 )
 ```
 
-**Unasserted edges of the contract.** The rest were behaviours at the edges of each contract that no assertion pinned down: `quote=single` returning double quotes, a `libds` parameter that was ignored in favour of the default, a missing key returning a placeholder instead of nothing, a view that `mf_existds` should recognise, deleted rows that `mf_nobs` should not count. One is worth remembering. The `mf_getvarcount` test did pass a lowercase `typefilter=c`, but against a table of numeric columns where the expected answer was 0 - which is also what a filter that matches nothing returns. Remove the `%upcase` and it still passed.
+## Edge cases: would a broken macro give the same answer?
 
-## When the macro is the one that is wrong
+An assertion is only useful if a broken macro would give a different answer. Suppose a test checks that the type filter of `mf_getvarcount` is case insensitive by passing a lowercase `typefilter=c` against a table of numeric columns, and expecting 0. Zero is also what a filter that matches nothing returns, so removing the `%upcase` changes nothing the test can see. Pointing the same call at a table that has character columns fixes it:
 
-A gap in a test can also be hiding a defect. [mf_getuniquelibref](https://core.sasjs.io/mf__getuniquelibref_8sas.html) returns an unused libref for a given prefix by trying numbered candidates in turn, and its loop read:
+```sas
+%mp_assert(
+  iftrue=(%mf_getvarcount(sashelp.class,typefilter=c)=2),
+  desc=Checking that the type filter is case insensitive,
+  outds=work.test_results
+)
+```
+
+`sashelp.class` has two character columns, so the real macro returns 2 and the mutant returns 0.
+
+The same applies to the paths a test rarely takes: the dataset that will not open, the key that is not there, the view where a table was expected. Each needs an expected value that only a correct macro produces.
+
+## A fixed bug is a ready-made mutation
+
+Take a loop that looks for the first unused libref:
 
 ```sas
   %do x = 0 %to &maxtries;
@@ -143,24 +148,35 @@ A gap in a test can also be hiding a defect. [mf_getuniquelibref](https://core.s
   %end;
 ```
 
-An iterative `%do` already increments `x`, so the extra `%let` made the search step twice and try only every other candidate. When every candidate it did try was taken, it reported that no libref was available, even with the skipped ones free. The test never noticed, because it never occupied a candidate before asking for a libref with the same prefix. [Pull request 594](https://github.com/sasjs/core/pull/594) removed the line, added tests that occupy candidates first, and added a mutation that puts the line back - so the old bug is now a definition the suite has to keep killing.
+An iterative `%do` already increments `x`, so the extra `%let` makes the search try only every other candidate. A test that asks for one libref in a clean session passes, because the first candidate is free.
 
-## Survivors that stay
+Once the line is removed, putting it back is a mutation with a known outcome. If the test still passes with the bug restored, the test is not exercising the search, and it needs a case where earlier candidates are already assigned.
 
-A survivor is not automatically a defect. In `mf_getvarlist`, changing `%if &nvars>0` to `%if &nvars>=0` cannot matter: with zero columns the loop has nothing to iterate over either way. In `mf_getkeyvalue`, the `ds` variable is declared `%local` and never assigned or read, so dropping the declaration changes nothing. Equivalent mutants like these are recorded as `"expected": "survived"` with a note saying why, so the report shows a genuine gap as a mismatch instead of burying it among known ones.
+## Survivors you leave alone
 
-## What it is not
+A survivor is not automatically a gap. Changing `%if &nvars>0` to `%if &nvars>=0` in front of a loop from 1 to `&nvars` cannot matter, because with zero columns the loop has nothing to iterate over either way. Removing a name from `%local` changes nothing if the macro never assigns that variable. Note why each one is equivalent, so that nobody investigates it twice.
 
-* **Not a gate.** The mutations never run in CI, which has no SAS server. CI runs the harness's own unit tests, one of which checks that every definition still matches its macro exactly once - so editing a macro cannot silently leave a stale definition behind.
-* **Not fast.** Every definition is compiled, built, deployed and tested separately, and each compile builds the whole library, so a run is measured in minutes and grows with every definition added.
-* **Not the whole picture by default.** A definition names one test, but a low-level macro such as `mf_getattrn` is executed by dozens. The runner works that out from the compiled programs - the ones containing `%macro mf_getattrn(` - and `--all-covering` runs them all.
-* **Not proof the macros are correct.** It says whether the tests would notice certain changes, and nothing more.
+## Running a mutation by hand
 
-## Trying it on your own macros
+1. Run the macro's test and confirm that it passes. A test that is already failing cannot show anything.
+2. Make one change to a copy of the macro, in a scratch location that no real job reads from.
+3. Make sure the test runs the changed copy. SAS compiles an autocall macro once per session, so start a fresh session. If your macros are compiled into the program, as `sasjs compile` does, rebuild first.
+4. Run the test. A failure means the mutant was killed, and a pass means it survived.
+5. Put the macro back. For a survivor, write the assertion, then check that it passes on the real macro and fails on the mutant.
 
-The harness is written for the layout of the core repo, but the runner and its helper library are plain Node with no dependencies beyond the SASjs CLI, and the [README](https://github.com/sasjs/core/blob/main/mutation/README.md) sets out the safety rules - above all, never point it at an app location that something real uses. The background is in [issue 560](https://github.com/sasjs/core/issues/560), and the harness arrived in [pull request 590](https://github.com/sasjs/core/pull/590).
+One change at a time matters. With two changes in place, a failing test does not tell you which one it caught.
 
-You do not need the tooling to borrow the idea. Pick a macro, change one line by hand, and run its test. If it still passes, you have found your next assertion. For the library these tests protect, see our [tour of SASjs Core](/sasjs-core-macros/).
+## Automating it
+
+Doing this by hand gets tedious after a few mutations. SASjs Core has a [small runner](https://github.com/sasjs/core/tree/main/mutation) that takes a list of find and replace changes, applies them one at a time in a temporary copy of the project, and runs the matching test on a real SAS server from a scratch app location. Its README covers how to run it safely.
+
+## What it costs
+
+Each mutant is a complete run of the test on a SAS server, so mutation testing is slow. It suits an occasional audit of a macro that many jobs depend on, not a check on every commit.
+
+It also only measures the tests. Killing every mutant shows that the tests would notice those particular changes, and says nothing about a bug nobody thought to simulate.
+
+The scope mutation is a good one to start with: drop one name from a `%local` statement, seed the caller, and run the test. The macros used here are all in SASjs Core, and there is more about the library in our [tour of it](/sasjs-core-macros/).
 
 <!--
 Image prompt (the brief the published cover was generated from, using google/gemini-3-pro-image):
@@ -181,19 +197,21 @@ Source LinkedIn post:
 
 Your SAS macro tests pass. Would they still pass if the macro was wrong?
 
-We have been breaking SASjs Core macros on purpose - small, reviewed changes, one at a time, each run against a real SAS server - to see whether the tests notice.
+Mutation testing answers that. Change one line of the macro on purpose, run its tests, and see whether anything fails. If nothing does, you have found an assertion nobody wrote.
 
-Often they did not. What kept slipping through:
+Mutations worth trying on a SAS macro:
 
-→ Scope leaks - a dropped %local is invisible unless the caller already has a variable of that name
-→ Dataset handles left open after a read
-→ Edges of the contract - the position, the empty result, the lowercase option, the view, the deleted row
+→ Drop one name from the %local statement
+→ Replace close() with a constant
+→ Change what the failure path returns
+→ Remove an %upcase
+→ Ignore a parameter
 
-⚡ Nearly every time the macro was right and nothing was checking. Sometimes it was the macro: one loop stepped twice and skipped every other candidate.
+⚡ Macro bugs are often quiet. A leaked macro variable or a dataset left open puts nothing in the log, and a test that only checks the usual case passes either way.
 
-Each gap found so far is now an assertion, and the harness is open source in sasjs/core, with the rules for running it safely.
+The post works through each one with SASjs Core macros and sashelp.class, and shows the assertion that catches it.
 
-Full walkthrough with SAS examples ✅ https://sasapps.io/sasjs-core-mutation-testing/
+Read it ✅ https://sasapps.io/sasjs-core-mutation-testing/
 
 #SAS #SASjs #OpenSource #Testing
 -->
