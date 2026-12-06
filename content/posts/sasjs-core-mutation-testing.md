@@ -45,11 +45,11 @@ A mutation that turns that position into a plain 1:
 }
 ```
 
-The test at the time asserted `%mf_existvar(sashelp.class,age)>0`. The real macro satisfies that, and so does the mutant, so the mutant survived: half of the documented contract was untested. The assertion that kills it checks the third column of a three column fixture:
+The test at the time asserted `%mf_existvar(sashelp.class,age)>0`. The real macro satisfies that, and so does the mutant, so the mutant survived: half of the documented contract was untested. An assertion that kills it asks for the position itself - `age` is the third column of `sashelp.class`:
 
 ```sas
 %mp_assert(
-  iftrue=(%mf_existvar(work.existvar_order,var_c)=3),
+  iftrue=(%mf_existvar(sashelp.class,age)=3),
   desc=Checking that the position of the variable is returned,
   outds=work.test_results
 )
@@ -104,7 +104,7 @@ The list of definitions keeps growing, so this post does not count them - the de
 %let rc=keep me;
 
 %mp_assertscope(SNAPSHOT)
-%put scope check:%mf_existvar(work.existvar_order,var_a);
+%put scope check:%mf_existvar(sashelp.class,age);
 %mp_assertscope(COMPARE,
   desc=Checking that mf_existvar does not leak scope,
   outds=work.test_results
@@ -114,6 +114,10 @@ The list of definitions keeps growing, so this post does not count them - the de
 **Dataset handles left open.** Replacing `%sysfunc(close(&dsid))` with a constant went unnoticed in several macros, because no test went back to a table that code path had opened. A dataset that is still open cannot be renamed, and `rename()` reports through its return code instead of the log, so the check is one assertion:
 
 ```sas
+data work.existvar_handles;
+  x=1;
+run;
+
 %put handle check:%mf_existvar(work.existvar_handles,x);
 
 %mp_assert(
@@ -185,7 +189,7 @@ Often they did not. What kept slipping through:
 → Dataset handles left open after a read
 → Edges of the contract - the position, the empty result, the lowercase option, the view, the deleted row
 
-⚡ Nearly every time the macro was right and nothing was checking. Once it was the macro: a loop that stepped twice and skipped every other candidate.
+⚡ Nearly every time the macro was right and nothing was checking. Sometimes it was the macro: one loop stepped twice and skipped every other candidate.
 
 Each gap found so far is now an assertion, and the harness is open source in sasjs/core, with the rules for running it safely.
 
